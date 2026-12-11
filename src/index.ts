@@ -13,3 +13,7 @@ export function getLabInfo(): LabInfo {
     ready: true,
   };
 }
+
+export * from "./core/types.js";
+export * from "./core/loop.js";
+export * from "./adapters/fake/fake-ports.js";
