@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.tinycode/
+*.log
+.DS_Store
