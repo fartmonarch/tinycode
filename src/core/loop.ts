@@ -22,8 +22,10 @@ import {
 
 // ============================================================================
 // 1. 纯函数：不可变状态构建与演进
+//    原则：永远不直接修改旧 state，而是拷贝一份新对象返回，方便回放与排查 Bug
 // ============================================================================
 
+/** 创建一个带唯一 ID 和时间戳的任务对象 */
 export function createTask(
   prompt: string,
   id: string = randomUUID(),
@@ -36,6 +38,7 @@ export function createTask(
   };
 }
 
+/** 根据任务创建第 0 轮初始状态：把用户提问作为第 1 条消息放进对话历史 */
 export function createInitialState(
   task: Task,
   now: number = task.createdAt,
@@ -54,6 +57,7 @@ export function createInitialState(
   };
 }
 
+/** 把模型刚拍板的决定（Assistant 消息）不可变地追加进状态 */
 export function appendAssistantDecision(
   state: AgentState,
   decision: Decision,
@@ -72,6 +76,7 @@ export function appendAssistantDecision(
   };
 }
 
+/** 把工具执行完拿到的观察结果追加进状态，并让循环轮次 iteration + 1 */
 export function appendToolObservation(
   state: AgentState,
   observation: Observation,
@@ -94,6 +99,7 @@ export function appendToolObservation(
   };
 }
 
+/** 把人类在 ask_human 阶段新输入的回答追加进状态，并让 iteration + 1 */
 export function appendUserMessage(
   state: AgentState,
   content: string,
@@ -177,25 +183,28 @@ function classifyModelErrorCode(error: unknown): RunErrorCode {
 
 // ============================================================================
 // 4. 核心事件流循环（runAgentLoop）
+//    async function* 是“异步生成器”：每执行到一个 yield，就会暂停并向外吐出一条实时事件
 // ============================================================================
 
 export async function* runAgentLoop(
   options: RunLoopOptions,
 ): AsyncGenerator<AgentEvent, AgentState, void> {
   const runId = options.runId ?? toRunId(randomUUID());
+  // 合并默认预算：最大轮次、最大工具调用次数、最大超时毫秒数
   const budget: RunBudget = {
     maxIterations: options.budget?.maxIterations ?? DEFAULT_RUN_BUDGET.maxIterations,
     maxToolCalls: options.budget?.maxToolCalls ?? DEFAULT_RUN_BUDGET.maxToolCalls,
     timeoutMs: options.budget?.timeoutMs ?? DEFAULT_RUN_BUDGET.timeoutMs,
   };
 
+  // 把“外部用户取消信号”和“超时倒计时信号”拧成同一根急停拉绳 combinedSignal
   const timeoutSignal = AbortSignal.timeout(budget.timeoutMs);
   const combinedSignal = options.signal
     ? AbortSignal.any([options.signal, timeoutSignal])
     : timeoutSignal;
 
   const startedAt = Date.now();
-  let sequence = 0;
+  let sequence = 0; // 严格递增的事件序号：1, 2, 3...
   let state = createInitialState(options.task, startedAt);
   let toolCalls = 0;
   let totalInputTokens = 0;
@@ -203,6 +212,7 @@ export async function* runAgentLoop(
   let hasTokenMetrics = false;
   let lastModel: string | undefined;
 
+  /** 每次发事件前调用，自动生成递增序号 sequence 和当前时间戳 */
   const nextEnvelope = (): {
     readonly runId: RunId;
     readonly sequence: number;
@@ -216,6 +226,7 @@ export async function* runAgentLoop(
     };
   };
 
+  /** 汇总本次运行的 Token、工具调用次数与总耗时 */
   const buildUsageSummary = (): UsageSummary => ({
     ...(hasTokenMetrics
       ? { inputTokens: totalInputTokens, outputTokens: totalOutputTokens }
@@ -225,6 +236,8 @@ export async function* runAgentLoop(
     ...(lastModel !== undefined ? { model: lastModel } : {}),
   });
 
+  // ⚠️ 注意：下面只是“定义”了两个应急收尾小助手函数，此时不会执行里面的 yield！
+  // 只有后面真的遇到取消、超时或失败，用 yield* 调用它们时才会执行。
   const emitAbortOrTimeout = function* (): Generator<AgentEvent, AgentState, void> {
     yield {
       ...nextEnvelope(),
@@ -266,12 +279,15 @@ export async function* runAgentLoop(
     return state;
   };
 
+  // 👉 真正从上往下执行到的第 1 个语句：广播“开始运行”事件（序号 #1）
   yield {
     ...nextEnvelope(),
     type: "run_started",
   };
 
+  // 进入 Agent 核心主循环：看状态 -> 问模型 -> 执行工具/回复 -> 更新状态 -> 下一轮
   while (true) {
+    // 1. 每轮开头先检查急停信号（用户取消或超时）和最大轮次预算
     if (combinedSignal.aborted) {
       return yield* emitAbortOrTimeout();
     }
@@ -283,11 +299,13 @@ export async function* runAgentLoop(
       );
     }
 
+    // 2. 广播“正在请求模型”
     yield {
       ...nextEnvelope(),
       type: "model_requested",
     };
 
+    // 3. 通过 ModelPort 插座向模型（假模型或真实 Pi SDK）发起决策请求
     let modelResult: ModelStepResult;
     try {
       modelResult = await options.model.decide(state, combinedSignal);
@@ -305,6 +323,7 @@ export async function* runAgentLoop(
       return yield* emitAbortOrTimeout();
     }
 
+    // 4. 记录模型返回的 Token 用量，并把模型决定写进状态
     if (modelResult.usage) {
       if (
         modelResult.usage.inputTokens !== undefined ||
@@ -328,7 +347,9 @@ export async function* runAgentLoop(
       decision,
     };
 
+    // 5. 根据模型的 3 选 1 决策分流处理：respond（完成）/ call_tool（调工具）/ ask_human（问人类）
     switch (decision.kind) {
+      // 分支 A：模型决定直接回答，结束循环
       case "respond": {
         const status = decision.status ?? "complete";
         // 防原地空转守卫：非 partial 模式下返回纯空白内容视为无有效进展
@@ -356,6 +377,7 @@ export async function* runAgentLoop(
         return state;
       }
 
+      // 分支 B：模型决定调用工具，执行完后把结果塞进状态继续下一轮
       case "call_tool": {
         if (toolCalls >= budget.maxToolCalls) {
           return yield* emitFailure(
@@ -407,6 +429,7 @@ export async function* runAgentLoop(
           durationMs,
         };
 
+        // 无论工具成功还是报错（非取消），都封装为 Observation 喂回给下一轮模型
         const observation: Observation = {
           toolCallId: decision.toolCallId,
           toolName: decision.intent.name,
@@ -430,6 +453,7 @@ export async function* runAgentLoop(
         break;
       }
 
+      // 分支 C：模型拿不准，向人类提问等待输入后继续下一轮
       case "ask_human": {
         yield {
           ...nextEnvelope(),
@@ -474,6 +498,7 @@ export async function* runAgentLoop(
         break;
       }
 
+      // 编译期穷尽检查：如果以后给 Decision 加了第 4 种类型却忘了写 case，这里会直接编译报错
       default: {
         const _exhaustive: never = decision;
         throw new Error(`未处理的决策分支: ${JSON.stringify(_exhaustive)}`);
