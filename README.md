@@ -1,4 +1,4 @@
-# TinyCode-H-Lab
+# TinyCode
 
 **一个用于系统学习 Coding Agent 核心原理与工程实践的 TypeScript 实验仓库。**
 
@@ -32,7 +32,7 @@
 ## 目录结构
 
 ```text
-tinycode-h-lab/
+tinycode/
 ├── docs/
 │   ├── ROADMAP.md            # 分阶段开发路线图
 │   ├── pi-sdk-mapping.md     # Pi SDK 接口映射说明
