@@ -1,42 +1,106 @@
-# TinyCode Plan-H Lab
+# TinyCode-H-Lab
 
-这是一个用于**按方案 H（`R01 / R09 / R13 / R18 / R21`）从零复现并二开强化 TinyCode** 的独立实验仓库。  
-目标是通过 **“弱模型 + `pi-coding-agent` Skill + `fullstack-desktop`（`typescript-pro` 等）Skill”** 协同开发，跑通核心闭环并深化这 5 个核心工程点。
+**一个用于系统学习 Coding Agent 核心原理与工程实践的 TypeScript 实验仓库。**
 
----
-
-## 一、方案 H 复现与二开强化清单
-
-| 编号 | 核心模块 | 基础复现目标 | 推荐二开强化点（简历差异化亮点） |
-|---|---|---|---|
-| **R01** | 分层架构与运行时装配 | 表现层（CLI）→ 策略层（Core/Policy）→ 内核层（Pi Runtime `pi-agent-core` / `pi-ai`）解耦 | 严格按 `pi-coding-agent` Skill 抽出 `ModelPort` / `ToolPort` / `SessionStore` 接口与有序 `AgentEvent` 事件流，实现不改 Core 即可切换 Mock 与真实 LLM |
-| **R09** | 权限闸门五层裁决 | 静态规则 → 硬拒绝正则（`HARD_DENY_BASH`）→ 会话词边界前缀记忆 → `auto` 模式 → 审批回调（缺失即拒绝） | 增加**结构化权限审计日志**（记录每次裁决命中的层级、原因、模式与时间戳），并补充常见高危变体命令的加固测试用例 |
-| **R13** | Token 预算与自动压缩 | `transformContext` 钩子在超阈值（窗口 × 0.8）时触发摘要压缩，保留最近几轮对话不压缩 | 增加**压缩前后 Token 节省统计事件**与**工具长输出防爆前置截断（R12 联动）**，在压缩失败时支持安全降级裁剪而非中断会话 |
-| **R18** | 只读子代理监督制度 | 独立白名单工具集（仅 `read/grep/find/ls`）、禁止递归派生、并发上限控制、结构化结果返回 | 增加**子代理执行预算与超时隔离**（独立 `AbortSignal` + 最大步数/耗时限制）与结构化 Trace 摘要，确保单个子代理失败不影响主流程 |
-| **R21** | 全离线 Mock E2E 门禁 | 基于 `fauxProvider` / 脚本化 Mock 模型跑通工具调用、权限拒绝、压缩触发与子代理端到端测试 | 引入 `pi-coding-agent` Skill 强调的 **Golden Transcript（黄金转录回放）** 回归测试，确保 Fake 与真实适配器语义一致 |
-
-> **范围取舍建议**：练手初期可先用简洁 CLI（`-p` 单次模式 + 交互命令行）跑通全部 5 个核心模块与测试；若后续时间充裕，再接入 `pi-tui` 或结合 `fullstack-desktop` 扩展桌面界面。
+本项目基于 [Pi](https://github.com/earendil-works/pi) 运行时（`@earendil-works/pi-agent-core`、`@earendil-works/pi-ai`）构建，从零拆解并实现了一个极简但完整的 Coding Agent Harness，涵盖核心执行循环、工具系统、权限闸门、会话持久化、上下文工程、只读子代理以及全离线端到端评测。
 
 ---
 
-## 二、快速开始
+## 核心特性
 
-```powershell
+- **分层内核与标准端口契约（`src/core/` & `src/adapters/`）**
+  - 纯 TypeScript 领域内核（`AgentState`、`Decision`、`ModelPort`、`ToolPort`），与具体 LLM SDK 解耦。
+  - 统一通过 `AbortSignal` 贯穿取消与超时控制，内置 `RunBudget` 预算限制与 `no_progress` 防空转守卫，对外输出有序产品级 `AgentEvent` 事件流。
+  - 通过 `PiModelPort` 对接真实模型厂商（Anthropic、OpenAI、DeepSeek、Google 等）与 Pi 官方 `fauxProvider` 离线 Mock 驱动。
+- **7 大内置工具与工作区边界守卫（`src/tools/`）**
+  - 提供 `read`、`write`、`edit`（精确匹配并返回 Unified Diff）、`bash`（超时与输出封顶）、`grep`、`find`、`ls` 七个工具，使用 `zod` 做参数校验。
+  - 通过双侧 `fs.realpathSync` 校验限制文件工具仅在项目工作区内操作，防止 `../` 与软链接逃逸。
+- **五层权限闸门与结构化审计（`src/permissions/`）**
+  - Shell 命令三级风险分类（`safe` / `write` / `destructive`）与五层裁决顺序：灾难级硬拒绝正则（`HARD_DENY_BASH`）→ 静态规则放行 → 会话级词边界前缀记忆 → `auto` 模式 → 交互式审批回调（无头 `-p` 模式缺失回调时默认安全拒绝）。
+  - 每次权限裁决均生成可追溯的结构化审计日志（命中层级、原因、模式与时间戳）。
+- **崩溃安全会话与上下文工程（`src/session/` & `src/context/`）**
+  - 一会话一文件追加写入 `<dataHome>/sessions/<id>.jsonl`，自动跳过崩溃残缺尾行，支持按项目目录 `--continue` 续聊与 `--session <id>` 恢复。
+  - 工具超长输出自动掐头留尾截断并将完整文本归档为附件；对话超阈值时按 `user` 消息边界自动摘要压缩为 `<conversation-summary>`（支持失败安全降级裁剪）。
+- **只读子代理监督与渐进式技能（`src/agents/` & `src/skills/`）**
+  - 最多 3 个并发的只读子代理（仅提供 `read / ls / find / grep`，禁止递归派生，具备独立预算与超时隔离）。
+  - 支持扫描 `.tinycode/skills/<name>/SKILL.md`，系统提示词仅注入名称与简介，按需通过 `load_skill` 加载正文。
+- **全离线评测与黄金转录回归（`tests/`）**
+  - 基于 `fauxProvider` 驱动真实 `Harness` 完成全离线自动修 Bug 端到端测试与 Golden Transcript 事件序列断言。
+
+---
+
+## 目录结构
+
+```text
+tinycode-h-lab/
+├── docs/
+│   ├── ROADMAP.md            # 分阶段开发路线图
+│   ├── pi-sdk-mapping.md     # Pi SDK 接口映射说明
+│   └── LAB_MANUAL.md         # 核心机制动手实验手册（破坏 → 观察 → 修复）
+├── src/
+│   ├── core/                 # 纯领域类型、状态演进与事件循环
+│   ├── adapters/             # Fake 适配器与 PiModelPort 真实适配器
+│   ├── config/               # 配置加载与敏感字段安全检查
+│   ├── model/                # 模型注册表与离线 Mock 驱动
+│   ├── tools/                # 路径守卫、ToolRegistry 与 7 大内置工具
+│   ├── permissions/          # 命令分类器、静态规则与五层权限闸门
+│   ├── session/              # 追加式 JSONL 会话存储与管理器
+│   ├── context/              # 超长结果截断归档与上下文自动压缩
+│   ├── agents/               # 只读子代理监督管理器与调度工具
+│   ├── skills/               # 渐进式披露技能发现与按需加载
+│   ├── agent/                # 系统提示词与项目记忆 (TINY.md) 装配
+│   ├── cli/                  # 命令行参数解析、斜杠命令与交互入口
+│   └── bootstrap.ts          # 统一组合根装配 (bootstrapHarness)
+└── tests/                    # 14 个测试文件、46 条离线单元测试与 E2E 测试
+```
+
+---
+
+## 快速开始
+
+### 环境要求
+- Node.js `>= 22.19`
+
+### 安装与验证
+
+```bash
 npm install
 npm run typecheck
 npm test
+npm run build
+```
+
+### 运行 CLI
+
+```bash
+# 1. 全离线 Mock 模式（无需配置任何 API Key）
+npm run dev -- --model mock
+npm run dev -- -p "你好，请自我介绍" --model mock
+
+# 2. 连接真实大模型（API Key 仅通过环境变量传入）
+# PowerShell:
+$env:DEEPSEEK_API_KEY="sk-..."
+npm run dev -- --model deepseek/deepseek-chat
+
+# 3. 恢复当前目录最近一次会话
+npm run dev -- --continue
 ```
 
 ---
 
-## 三、给弱模型的起步 Prompt（建议新建对话在 `tinycode-h-lab` 中使用）
+## 安全边界说明
 
-```text
-请严格加载并遵循 `pi-coding-agent` 和 `typescript-pro` 两个 Skill，在当前空白仓库 `tinycode-h-lab` 中从零实现方案 H 版本的 TinyCode（聚焦 R01 分层架构、R09 五层权限闸门、R13 上下文自动压缩、R18 只读子代理、R21 全离线 Mock E2E 测试，暂不引入 TUI 和 MCP）。
+- 本项目的权限系统与路径守卫属于**应用层安全防护，而非操作系统级沙箱**；对不可信代码的隔离运行仍需依赖外部容器或虚拟机。
+- **API Key 仅允许通过环境变量配置**。若在 `.tinycode/config.json` 中检测到疑似密钥字段，启动时会主动输出安全警告。
 
-要求：
-1. 先拆解任务并提出最小 Core/Runtime 契约（ModelPort / ToolPort / AgentEvent / RunBudget），不要一上来堆砌文件。
-2. 遵循“先写 Core 与 Fake/Mock 适配器并跑通测试 → 再接入 `@earendil-works/pi-agent-core` / `pi-ai` 真实适配器”的顺序。
-3. 每完成一个模块，必须运行 `npm run typecheck` 和 `npm test` 验证通过后再进入下一步。
-4. 遇到不确定的 Pi SDK API，先查阅 `node_modules/@earendil-works/pi-agent-core` 和 `pi-ai` 的 `.d.ts` 类型定义，不要凭记忆猜测。
-```
+---
+
+## 延伸阅读
+
+- [分阶段学习路线图](docs/ROADMAP.md)
+- [Pi SDK 适配器映射笔记](docs/pi-sdk-mapping.md)
+- [动手实验手册（8 个破坏与修复实验）](docs/LAB_MANUAL.md)
+
+## License
+
+[MIT](./LICENSE)
